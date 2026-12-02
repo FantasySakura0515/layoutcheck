@@ -441,3 +441,25 @@ def test_a_picture_signature_does_not_excuse_markup(deck, out):
     )
     with pytest.raises(ValueError, match="讀不懂"):
         seal(deck, out)
+
+
+def test_doctype_base_inline_objects_and_indirect_formulas_do_not_travel(deck, out):
+    from layoutcheck.untrusted import sealed_copy as seal
+
+    office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    _with_member(
+        deck,
+        "Object 2/content.xml",
+        '<!DOCTYPE r [<!ENTITY leak SYSTEM "file:///etc/passwd">]>'
+        f'<r xmlns:office="{office}" xmlns:table="{table}" xml:base="file:///etc/">'
+        "<office:binary-data>PHN2Zy8+</office:binary-data>"
+        "<office:binary-data>iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==</office:binary-data>"
+        '<table:c table:condition="of:INDIRECT(&quot;x&quot;)" table:formula="of:=1+1"/>'
+        "</r>",
+    )
+    with zipfile.ZipFile(seal(deck, out)) as z:
+        part = z.read("Object 2/content.xml").decode()
+    for gone in ("DOCTYPE", "passwd", "xml:base", "PHN2Zy8+", "INDIRECT"):
+        assert gone not in part, gone
+    assert "iVBORw0KGgo" in part and "of:=1+1" in part
