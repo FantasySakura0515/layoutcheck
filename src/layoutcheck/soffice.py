@@ -11,8 +11,6 @@ from .untrusted import sealed_copy
 
 __all__ = ["find_soffice", "run_soffice_convert"]
 
-_ODF_SUFFIXES = {".odp", ".odt", ".ods", ".odg", ".otp", ".ott", ".ots"}
-
 _SOFFICE_TIMEOUT = 120
 
 _KNOWN_LOCATIONS = (
@@ -82,22 +80,26 @@ def run_soffice_convert(
     fmt: str,
     outdir: Path,
     timeout: int = _SOFFICE_TIMEOUT,
+    *,
+    trusted: bool = False,
 ) -> subprocess.CompletedProcess:
     """Convert ``src`` to ``fmt`` in ``outdir`` via an isolated soffice profile.
 
     Creates a throwaway profile directory, passes it as
     ``-env:UserInstallation``, captures stdout/stderr and cleans the profile up.
-    An ODF source is converted from a copy with its outside links removed
+    The source is converted from a copy with its outside links removed
     (:func:`layoutcheck.untrusted.sealed_copy`), so rendering someone else's
-    file cannot read local files or call out. Raises
-    :class:`subprocess.TimeoutExpired` on timeout, and ``ValueError`` /
-    ``zipfile.BadZipFile`` for an ODF source that cannot be read.
+    file cannot read local files or call out. Only ODF packages can be sealed;
+    anything else raises ``ValueError`` / ``zipfile.BadZipFile`` — whatever its
+    file name says. Pass ``trusted=True`` to convert a file you made yourself
+    (any format LibreOffice reads) as it is. Raises
+    :class:`subprocess.TimeoutExpired` on timeout.
     """
     profile_dir = Path(tempfile.mkdtemp(prefix="layoutcheck-soffice-profile-"))
     sealed_dir: Path | None = None
     try:
         _seed_profile(profile_dir)
-        if Path(src).suffix.lower() in _ODF_SUFFIXES:
+        if not trusted:
             # Same file name, so the output is named as the caller expects.
             sealed_dir = Path(tempfile.mkdtemp(prefix="layoutcheck-sealed-"))
             src = sealed_copy(Path(src), sealed_dir)

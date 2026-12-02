@@ -201,7 +201,7 @@ def test_a_too_wide_table_in_a_text_document(tmp_path, text_doc):
         "</tr></table><p>正常段落。</p></body></html>",
         encoding="utf-8",
     )
-    run_soffice_convert(find_soffice(), html, "odt:writer8", tmp_path)
+    run_soffice_convert(find_soffice(), html, "odt:writer8", tmp_path, trusted=True)
     report = check_layout(tmp_path / "wide.odt", find_soffice())
     assert report.status == "overflow"
     assert "AAAA" in report.findings[0].excerpt
@@ -289,3 +289,46 @@ def test_a_picture_linked_from_outside_the_document_is_not_fetched(deck, tmp_pat
         if shot.pixel(x, y)[:3] == (255, 0, 255)
     )
     assert magenta == 0
+
+
+def test_a_renamed_word_file_is_refused_whatever_it_is_called(tmp_path):
+    fake = tmp_path / "looks-like.odp"
+    with zipfile.ZipFile(fake, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/_rels/document.xml.rels", "<Relationships/>")
+    report = check_layout(fake, Path("soffice"))
+    assert report.status == "unavailable" and "不是 ODF" in report.message
+
+
+def test_only_targets_inside_the_package_survive_sealing(deck, tmp_path):
+    from layoutcheck.untrusted import sealed_copy
+
+    xl = "http://www.w3.org/1999/xlink"
+    table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    text = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    form = "urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+    with zipfile.ZipFile(deck, "a") as z:
+        z.writestr(
+            "Object 1/content.xml",
+            f'<r xmlns:xlink="{xl}" xmlns:table="{table}" xmlns:text="{text}" xmlns:form="{form}">'
+            '<a xlink:href="file:///etc/passwd"/>'
+            '<a xlink:href="%2e%2e/%2e%2e/outside.png"/>'
+            '<a xlink:href="..\\..\\outside2.png"/>'
+            '<a xlink:href="Pictures/not-in-package.png"/>'
+            '<keep xlink:href="../Pictures/deco.svg"/>'
+            '<keep2 xlink:href="#anchor"/>'
+            '<text:a xlink:href="https://example.com/clickable"/>'
+            '<form:image form:image-data="http://example.com/beacon.png"/>'
+            '<text:dde-connection-decl text:name="d"/>'
+            "<table:table-cell table:formula=\"of:=WEBSERVICE(&quot;http://example.com/x&quot;)\"/>"
+            '<table:table-cell table:formula="of:=SUM([.A1:.A3])"/>'
+            "</r>",
+        )
+    out = tmp_path / "sealed"
+    out.mkdir()
+    with zipfile.ZipFile(sealed_copy(deck, out)) as z:
+        nested = z.read("Object 1/content.xml").decode()
+    for gone in ("passwd", "outside", "not-in-package", "beacon", "dde-connection", "WEBSERVICE"):
+        assert gone not in nested, gone
+    for kept in ("../Pictures/deco.svg", "#anchor", "example.com/clickable", "SUM("):
+        assert kept in nested, kept
