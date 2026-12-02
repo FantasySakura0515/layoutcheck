@@ -205,11 +205,25 @@ def _cm(value: Optional[str]) -> float:
     }.get(unit, number)
 
 
+# A real content.xml is a few hundred kilobytes. The cap is enforced while
+# reading, not from the size the archive claims, so a forged header cannot turn
+# a small download into gigabytes of memory.
+_MAX_XML_BYTES = 64 * 1024 * 1024
+
+
+def _read_member(package: zipfile.ZipFile, name: str) -> bytes:
+    with package.open(name) as member:
+        data = member.read(_MAX_XML_BYTES + 1)
+    if len(data) > _MAX_XML_BYTES:
+        raise ValueError(f"{name} 超過 {_MAX_XML_BYTES // (1024 * 1024)} MB,不讀取")
+    return data
+
+
 def _read_parts(path: Path) -> tuple[etree._Element, etree._Element]:
     with zipfile.ZipFile(path) as package:
-        content = safe_fromstring(package.read("content.xml"))
+        content = safe_fromstring(_read_member(package, "content.xml"))
         try:
-            styles = safe_fromstring(package.read("styles.xml"))
+            styles = safe_fromstring(_read_member(package, "styles.xml"))
         except KeyError:
             styles = content
     return content, styles

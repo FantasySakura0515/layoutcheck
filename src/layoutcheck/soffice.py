@@ -7,7 +7,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .untrusted import sealed_copy
+
 __all__ = ["find_soffice", "run_soffice_convert"]
+
+_ODF_SUFFIXES = {".odp", ".odt", ".ods", ".odg", ".otp", ".ott", ".ots"}
 
 _SOFFICE_TIMEOUT = 120
 
@@ -30,6 +34,25 @@ def find_soffice() -> Path | None:
     return None
 
 
+# Belt and braces for a profile that only ever opens other people's files: no
+# macros, no link updates. This is NOT what keeps a document from reaching
+# outside itself — see :mod:`layoutcheck.untrusted`, which is tested to.
+_PROFILE_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>
+"""
+
+
+def _seed_profile(profile_dir: Path) -> None:
+    user = profile_dir / "user"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / "registrymodifications.xcu").write_text(_PROFILE_SETTINGS, encoding="utf-8")
+
+
 def _build_soffice_cmd(
     soffice: Path, src: Path, fmt: str, outdir: Path, profile_dir: Path
 ) -> list[str]:
@@ -47,7 +70,9 @@ def _build_soffice_cmd(
         fmt,
         "--outdir",
         str(outdir),
-        str(src),
+        # Absolute, so a file named like an option ("-env:…", "--accept=…") is
+        # always read as a path.
+        str(Path(src).resolve()),
     ]
 
 
@@ -62,10 +87,20 @@ def run_soffice_convert(
 
     Creates a throwaway profile directory, passes it as
     ``-env:UserInstallation``, captures stdout/stderr and cleans the profile up.
-    Raises :class:`subprocess.TimeoutExpired` on timeout (callers handle it).
+    An ODF source is converted from a copy with its outside links removed
+    (:func:`layoutcheck.untrusted.sealed_copy`), so rendering someone else's
+    file cannot read local files or call out. Raises
+    :class:`subprocess.TimeoutExpired` on timeout, and ``ValueError`` /
+    ``zipfile.BadZipFile`` for an ODF source that cannot be read.
     """
     profile_dir = Path(tempfile.mkdtemp(prefix="layoutcheck-soffice-profile-"))
+    sealed_dir: Path | None = None
     try:
+        _seed_profile(profile_dir)
+        if Path(src).suffix.lower() in _ODF_SUFFIXES:
+            # Same file name, so the output is named as the caller expects.
+            sealed_dir = Path(tempfile.mkdtemp(prefix="layoutcheck-sealed-"))
+            src = sealed_copy(Path(src), sealed_dir)
         return subprocess.run(
             _build_soffice_cmd(soffice, src, fmt, outdir, profile_dir),
             # stdin must NOT be inherited: under an MCP/stdio host the parent's
@@ -80,3 +115,5 @@ def run_soffice_convert(
         )
     finally:
         shutil.rmtree(profile_dir, ignore_errors=True)
+        if sealed_dir is not None:
+            shutil.rmtree(sealed_dir, ignore_errors=True)

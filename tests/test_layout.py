@@ -231,3 +231,61 @@ def test_cli_exit_status_and_json(deck, tmp_path, capsys):
     assert payload["status"] == "overflow"
     assert payload["findings"][0]["page"] == 2
     assert all(Path(p).exists() for p in payload["pages"])
+
+
+# -- untrusted input ------------------------------------------------------------
+
+
+def test_an_oversized_xml_part_is_refused_not_loaded(deck, monkeypatch):
+    monkeypatch.setattr(lc, "_MAX_XML_BYTES", 1024)
+    report = lc.check_layout_pdf(deck, deck)
+    assert report.status == "unavailable" and "超過" in report.message
+
+
+def test_a_file_named_like_an_option_is_passed_as_a_path(tmp_path):
+    from layoutcheck.soffice import _build_soffice_cmd
+
+    argv = _build_soffice_cmd(Path("soffice"), Path("-env:x.odp"), "pdf", tmp_path, tmp_path)
+    assert Path(argv[-1]).is_absolute()
+
+
+@needs_soffice
+def test_a_picture_linked_from_outside_the_document_is_not_fetched(deck, tmp_path):
+    """A deck that links to a local file must render without that file's pixels."""
+    import pymupdf
+
+    from layoutcheck import render_pages
+
+    secret = tmp_path / "secret.png"
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 64, 64))
+    pix.set_rect(pix.irect, (255, 0, 255))
+    pix.save(secret)
+
+    ns = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+    with zipfile.ZipFile(deck) as package:
+        parts = {name: package.read(name) for name in package.namelist()}
+    content = etree.fromstring(parts["content.xml"])
+    page = content.find(f".//{{{ns}}}page")
+    frame = etree.SubElement(page, f"{{{ns}}}frame")
+    for key, value in (("x", "2cm"), ("y", "2cm"), ("width", "10cm"), ("height", "10cm")):
+        frame.set(f"{{urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0}}{key}", value)
+    image = etree.SubElement(frame, f"{{{ns}}}image")
+    image.set("{http://www.w3.org/1999/xlink}href", secret.as_uri())
+    image.set("{http://www.w3.org/1999/xlink}type", "simple")
+    parts["content.xml"] = etree.tostring(content, xml_declaration=True, encoding="UTF-8")
+    with zipfile.ZipFile(deck, "w") as out:
+        out.writestr(
+            zipfile.ZipInfo("mimetype"), parts.pop("mimetype"), compress_type=zipfile.ZIP_STORED
+        )
+        for name, data in parts.items():
+            out.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+
+    first = render_pages(deck, tmp_path / "png", dpi=40)[0]
+    shot = pymupdf.Pixmap(str(first))
+    magenta = sum(
+        1
+        for x in range(0, shot.width, 4)
+        for y in range(0, shot.height, 4)
+        if shot.pixel(x, y)[:3] == (255, 0, 255)
+    )
+    assert magenta == 0
