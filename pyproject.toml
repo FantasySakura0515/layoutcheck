@@ -1,0 +1,35 @@
+[project]
+name = "layoutcheck"
+dynamic = ["version"]
+description = "Find text that overflowed its box in a rendered .odp / .odt — measured by LibreOffice, not guessed"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "FantasySakura0515" }]
+keywords = ["odf", "odp", "odt", "libreoffice", "layout", "overflow", "slides", "agent"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Topic :: Office/Business :: Office Suites",
+]
+dependencies = ["lxml>=6.1,<7", "PyMuPDF>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+layoutcheck = "layoutcheck.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/layoutcheck/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/layoutcheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
