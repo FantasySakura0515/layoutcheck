@@ -372,13 +372,14 @@ def test_embedded_svg_is_sealed_too(deck, out):
         "<style>@import url(http://example.com/a.css); .a{fill:url(#g)}</style>"
         '<image xlink:href="file:///etc/passwd"/><image href="http://example.com/b.png"/>'
         '<rect style="fill:url(http://example.com/c.svg#p)"/>'
-        '<image href="data:image/png;base64,AAAA"/><use href="#g"/>'
+        '<image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg=="/><use href="#g"/>'
+        '<image href="data:image/png;base64,PHN2Zy8+"/>'
         '<image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>',
     )
     with zipfile.ZipFile(sealed_copy(deck, out)) as z:
         svg = z.read("Pictures/x.svg").decode()
     assert "passwd" not in svg and "example.com" not in svg
-    assert "svg+xml" not in svg
+    assert "svg+xml" not in svg and "PHN2Zy8+" not in svg  # markup, whatever it calls itself
     assert "data:image/png" in svg and "url(#g)" in svg and 'href="#g"' in svg
 
 
@@ -404,7 +405,7 @@ def test_svg_tricks_do_not_get_past_sealing(deck, out):
     _with_member(
         deck,
         "Pictures/tricky.bin",  # no .svg name, no svg namespace, a comment first
-        "<!-- hi --><svg><style>.a{fill:u\\72l(http://example.com/esc)}<!-- x -->"
+        " " * 5000 + "<!-- hi --><svg><style>.a{fill:u\\72l(http://example.com/esc)}<!-- x -->"
         "@import 'http://example.com/late.css';</style>"
         '<rect fill="url(http://example.com/attr#p)" mask="url(#m)"/></svg>',
     )
@@ -421,3 +422,12 @@ def test_compressed_markup_is_refused(deck, out):
     _with_member(deck, "Pictures/x.svgz", gzip.compress(b"<svg/>"))
     with pytest.raises(ValueError, match="壓縮過"):
         seal(deck, out)
+
+
+def test_a_photo_with_xml_metadata_is_still_just_a_photo(deck, out):
+    from layoutcheck.untrusted import sealed_copy as seal
+
+    photo = b"\xff\xd8\xff\xe1" + b"<?xml version='1.0'?><x:xmpmeta" + b"\x00" * 64
+    _with_member(deck, "Pictures/photo.jpg", photo)
+    with zipfile.ZipFile(seal(deck, out)) as z:
+        assert z.read("Pictures/photo.jpg") == photo

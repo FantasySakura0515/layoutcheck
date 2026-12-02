@@ -35,6 +35,8 @@ secrets, also run the process without network or access to those files.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import posixpath
 import re
 import zipfile
@@ -73,7 +75,22 @@ _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _CSS_URL = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\1\s*\)", re.IGNORECASE)
 _CSS_IMPORT = re.compile(r"@import[^;]*;?", re.IGNORECASE)
 
-_INLINE_RASTER = re.compile(r"data:image/(png|jpeg|jpg|gif|bmp|webp)[;,]", re.IGNORECASE)
+_INLINE_BASE64 = re.compile(r"data:[^,]*;base64,(.*)$", re.IGNORECASE | re.DOTALL)
+_RASTER_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")
+_FONT_MAGIC = (b"OTTO", b"\x00\x01\x00\x00", b"true", b"ttcf", b"wOFF", b"wOF2")
+
+
+def _is_inline_raster(value: str) -> bool:
+    """Judged by the bytes themselves; the media type is the document's claim."""
+    match = _INLINE_BASE64.match(value.strip())
+    if match is None:
+        return False
+    try:
+        head = base64.b64decode(re.sub(r"\s+", "", match.group(1))[:64] + "==", validate=False)
+    except (binascii.Error, ValueError):
+        return False
+    return head.startswith(_RASTER_MAGIC) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
 
 _RELATIONSHIP = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
 
@@ -114,7 +131,7 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
         # Inline bytes fetch nothing — as long as they are plain pixels. An
         # inline SVG or HTML is another document, with links of its own that
         # nothing here has looked at.
-        return _INLINE_RASTER.match(value) is not None
+        return _is_inline_raster(value)
     for _ in range(3):  # %252e%252e → %2e%2e → ..
         decoded = unquote(value)
         if decoded == value:
@@ -227,8 +244,17 @@ def _looks_like_xml(name: str, data: bytes) -> bool:
         return True
     if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] == b"\x00\x00\xfe\xff":
         return True  # UTF-16 / UTF-32 text
-    # Anything that opens with markup, whatever comes before the root element.
-    return data[:256].lstrip(b"\xef\xbb\xbf \t\r\n\x00").startswith(b"<")
+    # Anything that opens with markup, however much padding comes first — and
+    # anything that mentions a document root early on, whatever precedes it.
+    if data.lstrip(b"\xef\xbb\xbf \t\r\n\f\x00").startswith(b"<"):
+        return True
+    # A real picture or font is not markup even when it carries XML metadata
+    # (photos often embed an XMP packet); refusing those would refuse ordinary
+    # documents.
+    if data.startswith(_RASTER_MAGIC + _FONT_MAGIC) or data[8:12] == b"WEBP":
+        return False
+    head = data[:8192].lower()
+    return b"<svg" in head or b"<?xml" in head
 
 
 def _kind(path: Path, source: zipfile.ZipFile, members: Set[str], allow_ooxml: bool) -> str:
