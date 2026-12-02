@@ -75,21 +75,31 @@ _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _CSS_URL = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\1\s*\)", re.IGNORECASE)
 _CSS_IMPORT = re.compile(r"@import[^;]*;?", re.IGNORECASE)
 
-_INLINE_BASE64 = re.compile(r"data:[^,]*;base64,(.*)$", re.IGNORECASE | re.DOTALL)
-_RASTER_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")
+_INLINE_RASTER = re.compile(
+    r"data:image/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]*={0,2})$", re.IGNORECASE
+)
+_PNG, _JPEG, _GIF = b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", (b"GIF87a", b"GIF89a")
 _FONT_MAGIC = (b"OTTO", b"\x00\x01\x00\x00", b"true", b"ttcf", b"wOFF", b"wOF2")
+_BINARY_MAGIC = (_PNG, _JPEG, *_GIF, *_FONT_MAGIC)
 
 
 def _is_inline_raster(value: str) -> bool:
-    """Judged by the bytes themselves; the media type is the document's claim."""
-    match = _INLINE_BASE64.match(value.strip())
+    """A declared raster type, strict base64, and bytes that are that type."""
+    match = _INLINE_RASTER.match(value.strip())
     if match is None:
         return False
     try:
-        head = base64.b64decode(re.sub(r"\s+", "", match.group(1))[:64] + "==", validate=False)
+        data = base64.b64decode(match.group(2), validate=True)
     except (binascii.Error, ValueError):
         return False
-    return head.startswith(_RASTER_MAGIC) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    kind = match.group(1).lower()
+    if kind == "png":
+        return data.startswith(_PNG)
+    if kind == "jpeg":
+        return data.startswith(_JPEG)
+    if kind == "gif":
+        return data.startswith(_GIF)
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
 
 _RELATIONSHIP = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
@@ -248,13 +258,15 @@ def _looks_like_xml(name: str, data: bytes) -> bool:
     # anything that mentions a document root early on, whatever precedes it.
     if data.lstrip(b"\xef\xbb\xbf \t\r\n\f\x00").startswith(b"<"):
         return True
-    # A real picture or font is not markup even when it carries XML metadata
-    # (photos often embed an XMP packet); refusing those would refuse ordinary
-    # documents.
-    if data.startswith(_RASTER_MAGIC + _FONT_MAGIC) or data[8:12] == b"WEBP":
-        return False
     head = data[:8192].lower()
-    return b"<svg" in head or b"<?xml" in head
+    if b"<svg" in head or b"<!doctype" in head or b"<html" in head:
+        return True  # whatever the first bytes claim; unparseable → refused
+    # A real picture or font may carry an XML metadata packet (photos often
+    # embed XMP), and refusing those would refuse ordinary documents. Only a
+    # full signature earns that, and only for the bare "<?xml" marker.
+    if data.startswith(_BINARY_MAGIC) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return False
+    return b"<?xml" in head
 
 
 def _kind(path: Path, source: zipfile.ZipFile, members: Set[str], allow_ooxml: bool) -> str:

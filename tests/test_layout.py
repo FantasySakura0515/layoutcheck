@@ -431,3 +431,13 @@ def test_a_photo_with_xml_metadata_is_still_just_a_photo(deck, out):
     _with_member(deck, "Pictures/photo.jpg", photo)
     with zipfile.ZipFile(seal(deck, out)) as z:
         assert z.read("Pictures/photo.jpg") == photo
+
+
+def test_a_picture_signature_does_not_excuse_markup(deck, out):
+    from layoutcheck.untrusted import sealed_copy as seal
+
+    _with_member(deck, "Pictures/fake.png",
+        b"\x89PNG\r\n\x1a\n<svg><image href='http://example.com/x'/></svg>",
+    )
+    with pytest.raises(ValueError, match="讀不懂"):
+        seal(deck, out)
