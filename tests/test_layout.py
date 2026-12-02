@@ -463,3 +463,22 @@ def test_doctype_base_inline_objects_and_indirect_formulas_do_not_travel(deck, o
     for gone in ("DOCTYPE", "passwd", "xml:base", "PHN2Zy8+", "INDIRECT"):
         assert gone not in part, gone
     assert "iVBORw0KGgo" in part and "of:=1+1" in part
+
+
+def test_references_into_other_files_are_dropped_wherever_they_sit(deck, out):
+    from layoutcheck.untrusted import sealed_copy as seal
+
+    table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    _with_member(
+        deck,
+        "Object 3/content.xml",
+        f'<r xmlns:table="{table}">'
+        "<table:n table:cell-range-address=\"'file:///etc/passwd'#$Sheet1.A1\"/>"
+        '<table:c table:formula="oooc:=[.A1]"/>'
+        '<table:c table:formula="of:=SUM([.A1:.A3])" table:base-cell-address="$S.$A$1"/>'
+        "</r>",
+    )
+    with zipfile.ZipFile(seal(deck, out)) as z:
+        part = z.read("Object 3/content.xml").decode()
+    assert "passwd" not in part and "oooc:" not in part
+    assert "of:=SUM" in part and "base-cell-address" in part
