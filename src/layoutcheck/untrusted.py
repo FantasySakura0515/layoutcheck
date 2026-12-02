@@ -12,13 +12,15 @@ names something to load (``xlink:href``, ``*-url``, ``form:image-data``…) is
 kept only when its target is a member of the package; DDE connections are
 removed; formulas that call the web or read another file lose the formula and
 keep their stored value; link refresh on load is switched off; embedded SVG
-gets the same treatment, including ``url(…)`` in its styles. Hyperlinks a
+gets the same treatment, including ``url(…)`` in its styles, and inline
+``data:`` content is kept only when it is a plain raster image. Hyperlinks a
 reader would have to click (``text:a``, ``draw:a``) are left alone: nothing
 fetches them. For a layout check this changes nothing that matters — text
 frames and their text are untouched.
 
 Word-family files keep their outside targets in relationship parts instead;
-there, every relationship that leaves the package is dropped except hyperlinks.
+there, every relationship that leaves the package is dropped, hyperlinks
+included (the declared type cannot be trusted).
 They are only accepted when the caller asks (``allow_ooxml``).
 
 Everything here fails closed. A part that should be XML and does not parse, a
@@ -48,7 +50,6 @@ _TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 _TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 _OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 _CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
-_SVG = "http://www.w3.org/2000/svg"
 # Links that are only followed when a person clicks them.
 _CLICK_ONLY = {
     f"{{{_TEXT}}}a",
@@ -71,6 +72,8 @@ _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 # In SVG styles: url(#gradient) stays, url(anything else) goes. @import too.
 _CSS_URL = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\1\s*\)", re.IGNORECASE)
 _CSS_IMPORT = re.compile(r"@import[^;]*;?", re.IGNORECASE)
+
+_INLINE_RASTER = re.compile(r"data:image/(png|jpeg|jpg|gif|bmp|webp)[;,]", re.IGNORECASE)
 
 _RELATIONSHIP = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
 
@@ -108,7 +111,10 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
     if not value or value.startswith("#"):
         return True  # empty, or a place inside this same part
     if value[:5].lower() == "data:":
-        return True  # the bytes are right here; nothing is fetched
+        # Inline bytes fetch nothing — as long as they are plain pixels. An
+        # inline SVG or HTML is another document, with links of its own that
+        # nothing here has looked at.
+        return _INLINE_RASTER.match(value) is not None
     for _ in range(3):  # %252e%252e → %2e%2e → ..
         decoded = unquote(value)
         if decoded == value:
@@ -123,13 +129,32 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
     return resolved in members or any(m.startswith(resolved + "/") for m in members)
 
 
+def _css_unescape(css: str) -> str:
+    """Read CSS escapes the way a stylesheet parser does (``u\\72l`` is ``url``)."""
+
+    def char(match: "re.Match[str]") -> str:
+        try:
+            return chr(int(match.group(1), 16))
+        except (ValueError, OverflowError):
+            return ""
+
+    css = re.sub(r"\\([0-9A-Fa-f]{1,6})[ \t\r\n\f]?", char, css)
+    return re.sub(r"\\(.)", r"\1", css, flags=re.DOTALL)
+
+
 def _seal_css(css: str) -> str:
-    return _CSS_URL.sub("none", _CSS_IMPORT.sub("", css))
+    # Escapes are resolved before looking; no legitimate url() needs one.
+    return _CSS_URL.sub("none", _CSS_IMPORT.sub("", _css_unescape(css)))
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
 
 
 def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
     root = safe_fromstring(data)
     changed = False
+    is_svg = _local(root.tag) == "svg"  # by local name: the namespace is the file's own claim
     for element in list(root.iter()):
         if not isinstance(element.tag, str):
             continue
@@ -147,16 +172,20 @@ def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
                 if _is_target_attribute(name) and not _stays_inside(value, base, members):
                     del element.attrib[name]
                     changed = True
-        if element.tag.startswith(f"{{{_SVG}}}"):
-            style = element.get("style")
-            if style and _seal_css(style) != style:
-                element.set("style", _seal_css(style))
-                changed = True
-            if element.tag == f"{{{_SVG}}}style" and element.text:
-                sealed = _seal_css(element.text)
-                if sealed != element.text:
-                    element.text = sealed
+        # url(…) can sit in any attribute (style, fill, filter, mask…).
+        for name, value in list(element.attrib.items()):
+            if "url(" in _css_unescape(value).lower():
+                sealed = _seal_css(value)
+                if sealed != value:
+                    element.set(name, sealed)
                     changed = True
+        if is_svg and _local(element.tag) == "style":
+            # All of it, including text hidden after comments inside the element.
+            css = "".join(element.itertext())
+            for child in list(element):
+                element.remove(child)
+            element.text = _seal_css(css)
+            changed = True
         # settings.xml: never refresh links on load.
         if (
             element.tag == f"{{{_CONFIG}}}config-item"
@@ -169,7 +198,12 @@ def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
 
 
 def _seal_rels(data: bytes) -> bytes:
-    """Drop OOXML relationships that point outside the package (hyperlinks stay)."""
+    """Drop every OOXML relationship that points outside the package.
+
+    Hyperlinks go too. The type a relationship declares is the document's own
+    claim: one labelled "hyperlink" can still be referenced from a picture, and
+    would then be fetched. Losing clickable links costs a render nothing.
+    """
     root = safe_fromstring(data)
     changed = False
     for rel in list(root.iter(_RELATIONSHIP)):
@@ -179,7 +213,7 @@ def _seal_rels(data: bytes) -> bytes:
             or _SCHEME.match(target) is not None
             or target.startswith(("\\\\", "//"))
         )
-        if leaves and not rel.get("Type", "").endswith("/hyperlink"):
+        if leaves:
             parent = rel.getparent()
             if parent is not None:
                 parent.remove(rel)
@@ -191,8 +225,10 @@ def _looks_like_xml(name: str, data: bytes) -> bool:
     """By name *or* by content: a part LibreOffice would parse must be sealed."""
     if name.lower().endswith((".xml", ".svg", ".rels", ".rdf", ".xhtml")):
         return True
-    head = data[:256].lstrip(b"\xef\xbb\xbf \t\r\n")
-    return head.startswith((b"<?xml", b"<svg", b"<!DOCTYPE"))
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+        return True  # UTF-16 / UTF-32 text
+    # Anything that opens with markup, whatever comes before the root element.
+    return data[:256].lstrip(b"\xef\xbb\xbf \t\r\n\x00").startswith(b"<")
 
 
 def _kind(path: Path, source: zipfile.ZipFile, members: Set[str], allow_ooxml: bool) -> str:
@@ -238,6 +274,9 @@ def sealed_copy(path: Path, outdir: Path, *, allow_ooxml: bool = False) -> Path:
             total += len(data)
             if len(data) > _MAX_PART_BYTES or total > _MAX_TOTAL_BYTES:
                 raise ValueError(f"{path.name} 解開後太大,不處理")
+            if data[:2] == b"\x1f\x8b" or info.filename.lower().endswith(".svgz"):
+                # Compressed markup (.svgz) would reach LibreOffice unread.
+                raise ValueError(f"{path.name} 內含壓縮過的 {info.filename},不處理")
             if data and _looks_like_xml(info.filename, data):
                 try:
                     if kind == "ooxml" and not info.filename.lower().endswith(".svg"):
