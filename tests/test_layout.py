@@ -297,7 +297,7 @@ def test_a_renamed_word_file_is_refused_whatever_it_is_called(tmp_path):
         z.writestr("[Content_Types].xml", "<Types/>")
         z.writestr("word/_rels/document.xml.rels", "<Relationships/>")
     report = check_layout(fake, Path("soffice"))
-    assert report.status == "unavailable" and "不是 ODF" in report.message
+    assert report.status == "unavailable" and "不是可以處理的文件格式" in report.message
 
 
 def test_only_targets_inside_the_package_survive_sealing(deck, tmp_path):
@@ -332,3 +332,65 @@ def test_only_targets_inside_the_package_survive_sealing(deck, tmp_path):
         assert gone not in nested, gone
     for kept in ("../Pictures/deco.svg", "#anchor", "example.com/clickable", "SUM("):
         assert kept in nested, kept
+
+
+def _with_member(deck, name, data):
+    with zipfile.ZipFile(deck, "a") as z:
+        z.writestr(name, data)
+    return deck
+
+
+@pytest.fixture
+def out(tmp_path):
+    path = tmp_path / "sealed"
+    path.mkdir()
+    return path
+
+
+def test_the_sealed_copy_never_overwrites_the_original(deck):
+    from layoutcheck.untrusted import sealed_copy
+
+    with pytest.raises(ValueError, match="不能寫回原檔"):
+        sealed_copy(deck, deck.parent)
+
+
+def test_a_part_that_does_not_parse_refuses_the_whole_document(deck, out):
+    from layoutcheck.untrusted import sealed_copy
+
+    _with_member(deck, "Object 1/content.xml", "<r><unclosed></r>")
+    with pytest.raises(ValueError, match="讀不懂"):
+        sealed_copy(deck, out)
+
+
+def test_embedded_svg_is_sealed_too(deck, out):
+    from layoutcheck.untrusted import sealed_copy
+
+    _with_member(
+        deck,
+        "Pictures/x.svg",
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        "<style>@import url(http://example.com/a.css); .a{fill:url(#g)}</style>"
+        '<image xlink:href="file:///etc/passwd"/><image href="http://example.com/b.png"/>'
+        '<rect style="fill:url(http://example.com/c.svg#p)"/>'
+        '<image href="data:image/png;base64,AAAA"/><use href="#g"/></svg>',
+    )
+    with zipfile.ZipFile(sealed_copy(deck, out)) as z:
+        svg = z.read("Pictures/x.svg").decode()
+    assert "passwd" not in svg and "example.com" not in svg
+    assert "data:image/png" in svg and "url(#g)" in svg and 'href="#g"' in svg
+
+
+def test_a_package_that_is_two_formats_at_once_is_refused(deck, out):
+    from layoutcheck.untrusted import sealed_copy
+
+    _with_member(deck, "[Content_Types].xml", "<Types/>")
+    with pytest.raises(ValueError, match="同時像"):
+        sealed_copy(deck, out)
+
+
+def test_name_and_content_must_agree(deck, out):
+    from layoutcheck.untrusted import sealed_copy
+
+    renamed = Path(shutil.copy(deck, deck.with_name("really-a-deck.odt")))
+    with pytest.raises(ValueError, match="對不上"):
+        sealed_copy(renamed, out)

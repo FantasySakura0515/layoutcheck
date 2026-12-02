@@ -1,4 +1,4 @@
-"""Make a copy of an ODF document that cannot reach outside itself when rendered.
+"""Make a copy of a document that cannot reach outside itself when rendered.
 
 A document may point at things that are not in its package: a picture at
 ``file:///…`` or ``http://…``, a linked section, a DDE source, a downloadable
@@ -11,10 +11,20 @@ So the copy keeps only what points back into the package. Any attribute that
 names something to load (``xlink:href``, ``*-url``, ``form:image-data``…) is
 kept only when its target is a member of the package; DDE connections are
 removed; formulas that call the web or read another file lose the formula and
-keep their stored value; link refresh on load is switched off. Hyperlinks a
+keep their stored value; link refresh on load is switched off; embedded SVG
+gets the same treatment, including ``url(…)`` in its styles. Hyperlinks a
 reader would have to click (``text:a``, ``draw:a``) are left alone: nothing
 fetches them. For a layout check this changes nothing that matters — text
 frames and their text are untouched.
+
+Word-family files keep their outside targets in relationship parts instead;
+there, every relationship that leaves the package is dropped except hyperlinks.
+They are only accepted when the caller asks (``allow_ooxml``).
+
+Everything here fails closed. A part that should be XML and does not parse, a
+package that looks like two formats at once, a file whose name disagrees with
+what it contains: each is refused, because the alternative is handing
+LibreOffice bytes this code did not understand.
 
 This closes the ways a document asks LibreOffice to fetch something that we know
 of. It is not a sandbox: to render files from strangers on a machine that holds
@@ -34,11 +44,11 @@ from lxml import etree
 
 from .xmlsafe import safe_fromstring
 
-_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 _TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 _TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 _OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 _CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
+_SVG = "http://www.w3.org/2000/svg"
 # Links that are only followed when a person clicks them.
 _CLICK_ONLY = {
     f"{{{_TEXT}}}a",
@@ -58,7 +68,24 @@ _FORMULA = f"{{{_TABLE}}}formula"
 # file ('file:///…'#Sheet.A1). The cell keeps its stored value without it.
 _OUTSIDE_FORMULA = re.compile(r"WEBSERVICE|FILTERXML|\bDDE\s*\(|'[^']*'\s*#|://", re.IGNORECASE)
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
-_ODF_MIMETYPE_PREFIX = b"application/vnd.oasis.opendocument"
+# In SVG styles: url(#gradient) stays, url(anything else) goes. @import too.
+_CSS_URL = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\1\s*\)", re.IGNORECASE)
+_CSS_IMPORT = re.compile(r"@import[^;]*;?", re.IGNORECASE)
+
+_RELATIONSHIP = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
+
+_ODF_MIMETYPE_PREFIX = "application/vnd.oasis.opendocument."
+# What a package says it is must match what its name says it is: LibreOffice
+# looks at both, and a disagreement is a way to be read as something else.
+_ODF_SUFFIXES = {
+    "text": {".odt", ".ott", ".oth", ".odm", ".otm"},
+    "presentation": {".odp", ".otp"},
+    "spreadsheet": {".ods", ".ots"},
+    "graphics": {".odg", ".otg"},
+}
+_OOXML_SUFFIXES = {".docx", ".pptx", ".xlsx"}
+_OOXML_MARKERS = ("[Content_Types].xml", "_rels/.rels")
+
 _MAX_PART_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024
 
@@ -80,6 +107,8 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
     value = value.strip()
     if not value or value.startswith("#"):
         return True  # empty, or a place inside this same part
+    if value[:5].lower() == "data:":
+        return True  # the bytes are right here; nothing is fetched
     for _ in range(3):  # %252e%252e → %2e%2e → ..
         decoded = unquote(value)
         if decoded == value:
@@ -92,6 +121,10 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
     if resolved in (".", "") or resolved.startswith(".."):
         return False
     return resolved in members or any(m.startswith(resolved + "/") for m in members)
+
+
+def _seal_css(css: str) -> str:
+    return _CSS_URL.sub("none", _CSS_IMPORT.sub("", css))
 
 
 def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
@@ -109,12 +142,21 @@ def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
         if element.get(_FORMULA) and _OUTSIDE_FORMULA.search(element.get(_FORMULA)):
             del element.attrib[_FORMULA]
             changed = True
-        if element.tag in _CLICK_ONLY:
-            continue
-        for name, value in list(element.attrib.items()):
-            if _is_target_attribute(name) and not _stays_inside(value, base, members):
-                del element.attrib[name]
+        if element.tag not in _CLICK_ONLY:
+            for name, value in list(element.attrib.items()):
+                if _is_target_attribute(name) and not _stays_inside(value, base, members):
+                    del element.attrib[name]
+                    changed = True
+        if element.tag.startswith(f"{{{_SVG}}}"):
+            style = element.get("style")
+            if style and _seal_css(style) != style:
+                element.set("style", _seal_css(style))
                 changed = True
+            if element.tag == f"{{{_SVG}}}style" and element.text:
+                sealed = _seal_css(element.text)
+                if sealed != element.text:
+                    element.text = sealed
+                    changed = True
         # settings.xml: never refresh links on load.
         if (
             element.tag == f"{{{_CONFIG}}}config-item"
@@ -126,40 +168,87 @@ def _seal_xml(data: bytes, base: str, members: Set[str]) -> bytes:
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8") if changed else data
 
 
-def sealed_copy(path: Path, outdir: Path) -> Path:
+def _seal_rels(data: bytes) -> bytes:
+    """Drop OOXML relationships that point outside the package (hyperlinks stay)."""
+    root = safe_fromstring(data)
+    changed = False
+    for rel in list(root.iter(_RELATIONSHIP)):
+        target = rel.get("Target", "")
+        leaves = (
+            rel.get("TargetMode", "").lower() == "external"
+            or _SCHEME.match(target) is not None
+            or target.startswith(("\\\\", "//"))
+        )
+        if leaves and not rel.get("Type", "").endswith("/hyperlink"):
+            parent = rel.getparent()
+            if parent is not None:
+                parent.remove(rel)
+                changed = True
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8") if changed else data
+
+
+def _looks_like_xml(name: str, data: bytes) -> bool:
+    """By name *or* by content: a part LibreOffice would parse must be sealed."""
+    if name.lower().endswith((".xml", ".svg", ".rels", ".rdf", ".xhtml")):
+        return True
+    head = data[:256].lstrip(b"\xef\xbb\xbf \t\r\n")
+    return head.startswith((b"<?xml", b"<svg", b"<!DOCTYPE"))
+
+
+def _kind(path: Path, source: zipfile.ZipFile, members: Set[str], allow_ooxml: bool) -> str:
+    """``"odf"`` or ``"ooxml"``; raises ``ValueError`` for anything ambiguous."""
+    mimetype = ""
+    if "mimetype" in members:
+        with source.open("mimetype") as member:
+            mimetype = member.read(256).decode("ascii", errors="replace").strip()
+    looks_ooxml = any(marker in members for marker in _OOXML_MARKERS)
+    suffix = path.suffix.lower()
+
+    if mimetype.startswith(_ODF_MIMETYPE_PREFIX):
+        if looks_ooxml:
+            raise ValueError(f"{path.name} 同時像 ODF 又像 Word 家族的檔案,不處理")
+        # "text-web", "text-master", "presentation-template" → their base kind.
+        family = mimetype[len(_ODF_MIMETYPE_PREFIX) :].split("-", 1)[0]
+        if suffix not in _ODF_SUFFIXES.get(family, set()):
+            raise ValueError(f"{path.name} 的副檔名和內容({mimetype})對不上,不處理")
+        return "odf"
+    if allow_ooxml and looks_ooxml and not mimetype and suffix in _OOXML_SUFFIXES:
+        return "ooxml"
+    raise ValueError(f"{path.name} 不是可以處理的文件格式")
+
+
+def sealed_copy(path: Path, outdir: Path, *, allow_ooxml: bool = False) -> Path:
     """Write ``path`` into ``outdir`` under the same name, without outside links.
 
-    Raises ``ValueError`` for a file that is not an ODF package or is too large
-    to be a real document, and ``zipfile.BadZipFile`` for one that is not a zip.
+    Raises ``ValueError`` for a file that is not what its name says, that holds
+    a part which should be XML and is not, or that is too large to be a real
+    document; ``zipfile.BadZipFile`` for one that is not a zip at all.
     """
     path = Path(path)
     target = Path(outdir) / path.name
+    if target.resolve() == path.resolve():
+        raise ValueError("封住連結的副本不能寫回原檔")
     total = 0
     with zipfile.ZipFile(path) as source, zipfile.ZipFile(target, "w") as out:
-        # Decided by what the file is, not what it is called: LibreOffice sniffs
-        # content too, and a .docx renamed to .odp would be opened as a .docx
-        # with its own (unstripped) external relationships.
-        try:
-            with source.open("mimetype") as member:
-                kind = member.read(256)
-        except KeyError:
-            kind = b""
-        if not kind.startswith(_ODF_MIMETYPE_PREFIX):
-            raise ValueError(f"{path.name} 不是 ODF 文件,不處理")
         members = {info.filename for info in source.infolist()}
+        kind = _kind(path, source, members, allow_ooxml)
         for info in source.infolist():
             with source.open(info) as member:
                 data = member.read(_MAX_PART_BYTES + 1)
             total += len(data)
             if len(data) > _MAX_PART_BYTES or total > _MAX_TOTAL_BYTES:
                 raise ValueError(f"{path.name} 解開後太大,不處理")
-            if info.filename.lower().endswith(".xml"):
+            if data and _looks_like_xml(info.filename, data):
                 try:
-                    data = _seal_xml(data, posixpath.dirname(info.filename), members)
-                except etree.XMLSyntaxError:
-                    # Not XML LibreOffice can load either; a broken content.xml
-                    # simply fails the conversion.
-                    pass
+                    if kind == "ooxml" and not info.filename.lower().endswith(".svg"):
+                        if info.filename.lower().endswith(".rels"):
+                            data = _seal_rels(data)
+                    else:
+                        data = _seal_xml(data, posixpath.dirname(info.filename), members)
+                except etree.XMLSyntaxError as exc:
+                    # Never pass on bytes that could not be read: a part this
+                    # parser rejects but LibreOffice accepts would go unsealed.
+                    raise ValueError(f"{path.name} 的 {info.filename} 讀不懂,不處理") from exc
             stored = info.filename == "mimetype"
             out.writestr(
                 zipfile.ZipInfo(info.filename, date_time=info.date_time),
