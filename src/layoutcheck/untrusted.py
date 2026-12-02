@@ -132,7 +132,7 @@ def _stays_inside(value: str, base: str, members: Set[str]) -> bool:
 def _css_unescape(css: str) -> str:
     """Read CSS escapes the way a stylesheet parser does (``u\\72l`` is ``url``)."""
 
-    def char(match: "re.Match[str]") -> str:
+    def char(match: re.Match[str]) -> str:
         try:
             return chr(int(match.group(1), 16))
         except (ValueError, OverflowError):
@@ -225,7 +225,7 @@ def _looks_like_xml(name: str, data: bytes) -> bool:
     """By name *or* by content: a part LibreOffice would parse must be sealed."""
     if name.lower().endswith((".xml", ".svg", ".rels", ".rdf", ".xhtml")):
         return True
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] == b"\x00\x00\xfe\xff":
         return True  # UTF-16 / UTF-32 text
     # Anything that opens with markup, whatever comes before the root element.
     return data[:256].lstrip(b"\xef\xbb\xbf \t\r\n\x00").startswith(b"<")
